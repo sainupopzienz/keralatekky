@@ -24,7 +24,8 @@ Environment:
     REFRESH_COOLDOWN_MIN  minimum minutes between syncs, however they are triggered (default 30)
     MAX_RUN_MINUTES       a crawl running longer than this is killed (default 30)
     RATE_LIMIT_PER_MIN    requests per IP per minute (default 120)
-    TRUST_PROXY           1 = take the client IP from X-Real-IP (set when behind nginx)
+    TRUST_PROXY           1 = behind a reverse proxy (nginx, Render, Fly...): take the client IP from
+                          X-Real-IP / X-Forwarded-For so the rate limit is per visitor, not per proxy
     CORS_ORIGINS          comma list of allowed browser origins, or "*" (default: same-origin only)
 """
 import argparse, gzip, hashlib, hmac, json, os, re, shutil, signal, subprocess, sys, threading, time
@@ -220,12 +221,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         line = fmt % args
-        if "/healthz" not in line:
+        if "/healthz" not in line and "timed out" not in line:       # idle keep-alive sockets closing are not errors
             log(f"{self.client_ip()} {line}")
 
     def client_ip(self):
         if TRUST_PROXY:
-            return (self.headers.get("X-Real-IP") or self.client_address[0]).strip()
+            for name in ("X-Real-IP", "True-Client-IP", "CF-Connecting-IP"):   # nginx / Render / Cloudflare
+                real = (self.headers.get(name) or "").strip()
+                if real:
+                    return real
+            fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()   # set by Render/Fly/etc.
+            if fwd:
+                return fwd
         return self.client_address[0]
 
     def _origin(self):
@@ -284,8 +291,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/healthz":
-            return self._send(200, b"ok\n", "text/plain")
+        if path in ("/healthz", "/"):                         # "/" = what Render's own probe requests
+            return self._send(200, b"Kerala Tech Jobs API: ok\n", "text/plain")
         if not path.startswith("/api/"):
             return self._json(404, {"error": "not found"})
         if not LIMITER.allow(self.client_ip()):

@@ -20,7 +20,7 @@ Run (inside the data folder, usually started by server.py):
 
 Env: BROWSER_CHANNEL ("bundled" in Docker), BROWSER_NO_SANDBOX=1, MAX_PAGES, REQUESTS_CA_BUNDLE
 """
-import argparse, os, re, signal, sys, time
+import argparse, os, random, re, signal, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -69,10 +69,32 @@ if INSECURE:
     urllib3.disable_warnings()
 
 
+class Partial(Exception):
+    """A source stopped part-way (rate limit, outage): keep what was collected, but do not treat it as complete."""
+
+    def __init__(self, msg, jobs):
+        super().__init__(msg)
+        self.jobs = jobs
+
+
+def with_backoff(send, tries=5):
+    """Run send() -> Response. On 429/503 wait (Retry-After, else 5/15/45/120 s) and try again."""
+    for attempt in range(tries):
+        r = send()
+        if r.status_code in (429, 503) and attempt < tries - 1:
+            try:
+                wait = min(120.0, float(r.headers.get("Retry-After")))
+            except (TypeError, ValueError):
+                wait = min(120.0, 5 * 3 ** attempt)
+            print(f"  [rate limited {r.status_code}] waiting {wait:.0f}s before retry {attempt + 1}/{tries - 1}", flush=True)
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        return r
+
+
 def fetch(url):
-    r = requests.get(url, headers=HEADERS, timeout=30, verify=not INSECURE)
-    r.raise_for_status()
-    return r.text
+    return with_backoff(lambda: requests.get(url, headers=HEADERS, timeout=30, verify=not INSECURE)).text
 
 
 # ------------------------------------------------------------------ browser ----
@@ -214,11 +236,16 @@ def crawl_workday(src):
     base = f"https://{src['host']}/wday/cxs/{src['tenant']}/{src['site']}/jobs"
     jobs, offset, total = [], 0, None
     while offset < 2000:
-        r = requests.post(base, json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": ""},
-                          headers={**HEADERS, "Accept": "application/json"}, timeout=30, verify=not INSECURE)
-        r.raise_for_status()
-        d = r.json()
-        total = total or d.get("total") or None          # Workday reports the total on the first page only
+        body = {"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": ""}
+        try:
+            r = with_backoff(lambda: requests.post(base, json=body, headers={**HEADERS, "Accept": "application/json"},
+                                                   timeout=30, verify=not INSECURE))
+            d = r.json()
+        except (requests.RequestException, ValueError) as e:
+            if jobs:                                   # keep the pages already read
+                raise Partial(f"{type(e).__name__} after {len(jobs)} of {total or '?'} jobs: {str(e)[:120]}", jobs) from e
+            raise
+        total = total or d.get("total") or None        # Workday reports the total on the first page only
         posts = d.get("jobPostings") or []
         if not posts:
             break
@@ -232,29 +259,36 @@ def crawl_workday(src):
         offset += len(posts)
         if total and offset >= total:
             break
-        time.sleep(0.3)
+        time.sleep(1.0 + random.random() * 0.5)        # be gentle: Workday rate-limits fast clients
     return jobs
 
 
 PAGE_LINK = re.compile(r"[?&](?:page|p|pg|pageno|page_no|paged)=\d+", re.I)
 
 
-def crawl_html(src, debug=False):
-    """Visit page 1, then every pagination link the site shows; fall back to ?page=N+1.
+def page_no(u):
+    m = PAGE_LINK.search(u)
+    return int(re.search(r"\d+", m.group(0)).group(0)) if m else 1
 
+
+def crawl_html(src, debug=False):
+    """Visit page 1, then every pagination link the site shows; fall back to the next page number.
+
+    Pages are tracked by their number (not their URL text), so '?page=2' and '&search=&page=2' count once.
     Stops when a page brings nothing new, so it works even if the site ignores unknown pages."""
     parser = parse_rows if src["kind"] == "rows" else parse_cards
-    seen, jobs, visited = set(), [], set()
+    seen, jobs, done = set(), [], set()
     queue = [src["url"].format(n=1)]
-    while queue and len(visited) < MAX_PAGES:
+    while queue and len(done) < MAX_PAGES:
         u = queue.pop(0)
-        if u in visited:
+        n = page_no(u)
+        if n in done:
             continue
-        visited.add(u)
+        done.add(n)
         html = rendered_html(u, f"a[href*='{src['hint']}']") if src["render"] else fetch(u)
         soup = BeautifulSoup(html, "html.parser")
         page_jobs = parser(soup, u, src["hint"])
-        first = len(visited) == 1
+        first = len(done) == 1
         if debug and first:
             Path(f"debug_{src['name']}.html").write_text(html, encoding="utf-8")
             print(f"  [debug] {src['name']} page 1: {len(html)} bytes, {len(page_jobs)} jobs parsed")
@@ -266,13 +300,15 @@ def crawl_html(src, debug=False):
         for j in fresh:
             seen.add(norm_url(j["url"]))
         jobs += fresh
-        print(f"  [{src['name']}] page {len(visited)}: {len(fresh)} jobs")
+        print(f"  [{src['name']}] page {n}: {len(fresh)} jobs")
+        queued = {page_no(q) for q in queue}
         for a in soup.find_all("a", href=True):          # follow the site's own pagination links
             h = urljoin(u, a["href"]).split("#")[0]
-            if PAGE_LINK.search(h) and h not in visited and h not in queue:
+            if PAGE_LINK.search(h) and page_no(h) not in done and page_no(h) not in queued:
                 queue.append(h)
+                queued.add(page_no(h))
         if not queue:                                    # no links shown: guess the next page number
-            queue.append(src["url"].format(n=len(visited) + 1))
+            queue.append(src["url"].format(n=max(done) + 1))
         time.sleep(0.8)
     return jobs
 
@@ -371,9 +407,13 @@ def main():
     try:
         for src in sources:
             t0 = time.time()
+            partial = False
             try:
                 jobs = crawl_workday(src) if src["kind"] == "workday" else crawl_html(src, args.debug)
                 err = "" if jobs else "no jobs found (site changed or blocked?)"
+            except Partial as e:                                       # got some pages, then stopped
+                jobs, err, partial = e.jobs, f"partial: {e}", True
+                print(f"[!] {src['name']}: {err}", file=sys.stderr)
             except Exception as e:                                     # noqa: BLE001
                 jobs, err = [], f"{type(e).__name__}: {str(e)[:160]}"
                 print(f"[!] {src['name']}: {err}", file=sys.stderr)
@@ -385,12 +425,12 @@ def main():
                 j["company"] = j.get("company") or src.get("company", "")
                 j["location"] = j.get("location") or src["location"]
                 found[norm_url(j["url"])] = j
-            if found:
-                ok_sources.add(src["name"])        # only trust a source that returned something
+            if found and not partial:
+                ok_sources.add(src["name"])        # only a complete read may mark missing jobs inactive
             fresh = [j for k, j in found.items() if args.all or k not in store]
             all_found.update(found)
             new += fresh
-            meta[src["name"]] = {"count": len(found), "ok": bool(found), "error": err, "at": now,
+            meta[src["name"]] = {"count": len(found), "ok": bool(found) and not partial, "error": err, "at": now,
                                  "seconds": round(time.time() - t0)}
             print(f"[{src['name']}] {len(found)} jobs, {len(fresh)} to analyse"
                   + (f"  !! {err}" if err else ""))

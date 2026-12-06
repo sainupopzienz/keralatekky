@@ -7,6 +7,8 @@ services:
       context: ./backend
     image: local/ktj-api:latest
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
     environment:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}          # optional; enables /api/run, /api/status, exports
       REFRESH_HOURS: ${REFRESH_HOURS:-12}
