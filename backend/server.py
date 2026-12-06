@@ -398,6 +398,7 @@ def main():
         httpd.server_close()
         log("stopped")
 
+handler = Handler   # Vercel's Python runtime looks for a class named `handler`
 
 if __name__ == "__main__":
     main()
