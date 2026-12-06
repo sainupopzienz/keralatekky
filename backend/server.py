@@ -33,15 +33,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-# Project root
 ROOT = Path(__file__).resolve().parent
-
-# Load environment variables before accessing os.environ
-load_dotenv(ROOT / ".env")
-
-# Now initialize environment-dependent paths
 DATA = Path(os.environ.get("DATA_DIR") or ROOT).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 os.chdir(DATA)                       # report.py and the agent write their files relative to here
