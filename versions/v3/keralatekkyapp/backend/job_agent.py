@@ -72,9 +72,10 @@ if INSECURE:
 class Partial(Exception):
     """A source stopped part-way (rate limit, outage): keep what was collected, but do not treat it as complete."""
 
-    def __init__(self, msg, jobs):
+    def __init__(self, msg, jobs, status_code=None):
         super().__init__(msg)
         self.jobs = jobs
+        self.status_code = status_code
 
 
 def with_backoff(send, tries=5):
@@ -234,16 +235,21 @@ def workday_posted(text):
 
 def crawl_workday(src):
     base = f"https://{src['host']}/wday/cxs/{src['tenant']}/{src['site']}/jobs"
-    jobs, offset, total = [], 0, None
+    jobs, offset, total, status_code = [], 0, None, None
     while offset < 2000:
         body = {"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": ""}
+        response = None
         try:
-            r = with_backoff(lambda: requests.post(base, json=body, headers={**HEADERS, "Accept": "application/json"},
-                                                   timeout=30, verify=not INSECURE))
-            d = r.json()
+            response = with_backoff(lambda: requests.post(base, json=body, headers={**HEADERS, "Accept": "application/json"},
+                                                          timeout=30, verify=not INSECURE))
+            status_code = response.status_code
+            d = response.json()
         except (requests.RequestException, ValueError) as e:
+            error_response = getattr(e, "response", None)
+            status_code = response.status_code if response is not None else getattr(error_response, "status_code", None)
             if jobs:                                   # keep the pages already read
-                raise Partial(f"{type(e).__name__} after {len(jobs)} of {total or '?'} jobs: {str(e)[:120]}", jobs) from e
+                raise Partial(f"{type(e).__name__} after {len(jobs)} of {total or '?'} jobs: {str(e)[:120]}",
+                              jobs, status_code) from e
             raise
         total = total or d.get("total") or None        # Workday reports the total on the first page only
         posts = d.get("jobPostings") or []
@@ -260,7 +266,7 @@ def crawl_workday(src):
         if total and offset >= total:
             break
         time.sleep(1.0 + random.random() * 0.5)        # be gentle: Workday rate-limits fast clients
-    return jobs
+    return jobs, status_code
 
 
 PAGE_LINK = re.compile(r"[?&](?:page|p|pg|pageno|page_no|paged)=\d+", re.I)
@@ -408,14 +414,21 @@ def main():
         for src in sources:
             t0 = time.time()
             partial = False
+            status_code = None
             try:
-                jobs = crawl_workday(src) if src["kind"] == "workday" else crawl_html(src, args.debug)
+                if src["kind"] == "workday":
+                    jobs, status_code = crawl_workday(src)
+                else:
+                    jobs = crawl_html(src, args.debug)
                 err = "" if jobs else "no jobs found (site changed or blocked?)"
             except Partial as e:                                       # got some pages, then stopped
                 jobs, err, partial = e.jobs, f"partial: {e}", True
+                status_code = e.status_code
                 print(f"[!] {src['name']}: {err}", file=sys.stderr)
             except Exception as e:                                     # noqa: BLE001
                 jobs, err = [], f"{type(e).__name__}: {str(e)[:160]}"
+                error_response = getattr(e, "response", None)
+                status_code = getattr(error_response, "status_code", None)
                 print(f"[!] {src['name']}: {err}", file=sys.stderr)
             found = {}
             for j in jobs:
@@ -431,7 +444,7 @@ def main():
             all_found.update(found)
             new += fresh
             meta[src["name"]] = {"count": len(found), "ok": bool(found) and not partial, "error": err, "at": now,
-                                 "seconds": round(time.time() - t0)}
+                                 "seconds": round(time.time() - t0), "status_code": status_code}
             print(f"[{src['name']}] {len(found)} jobs, {len(fresh)} to analyse"
                   + (f"  !! {err}" if err else ""))
     finally:
@@ -480,3 +493,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -71,7 +71,7 @@ The app has three parts. A **React single-page app** (built to static files) is 
 ### Backend
 
 * **`server.py`** (API): one process, one thread per request.
-  * `GET /api/jobs` serves a **pre-serialised, gzipped JSON** rebuilt only when `jobs_store.json` changes. It sends an **ETag** and `Cache-Control: no-cache`, so browsers re-check on each visit and get a tiny `304` when nothing changed, while a finished sync is never hidden behind a stale copy.
+  * `GET /api/jobs` serves a **pre-serialised, gzipped JSON** rebuilt when `jobs_store.json` or per-source status changes. It sends an **ETag** and `Cache-Control: no-cache`, so browsers re-check on each visit and get a tiny `304` when nothing changed, while a finished sync is never hidden behind a stale copy.
   * `POST /api/refresh` is public but **globally throttled** (`REFRESH_COOLDOWN_MIN`), so no number of visitors can start more than one crawl per cooldown.
   * **Per-IP rate limit** on every route; request-size limit on POST; constant-time admin-token comparison.
   * **Scheduler thread** starts a sync at boot if data is stale, then every `REFRESH_HOURS`.
@@ -79,9 +79,9 @@ The app has three parts. A **React single-page app** (built to static files) is 
 * **`job_agent.py`** (crawler):
   1. For each source in `SOURCES`, list every job (Infopark: pages of an HTML table; Technopark: rendered page, following pagination links and "Load more" buttons; Rakuten: Workday JSON in pages of 20).
   2. For **new** jobs only, open the detail page (4 parallel plain requests; Chromium only as a capped fallback) and extract HR email, phone and experience.
-  3. Save to `jobs_store.json`. A source that returns nothing never deactivates existing jobs, and its failure is recorded in `meta.json`.
+  3. Save to `jobs_store.json`. A source failure never deletes or deactivates its saved jobs. Failed sources are hidden from public API responses; Rakuten is shown only when its latest response has HTTP status 200. The status is recorded in `meta.json`.
 * **`categories.py`**: rule-based role-family tagging from the job title (regular expressions; one job can belong to several families).
-* **`report.py`**: storage helpers, public payload (hides closed jobs), per-source status, CSV/Excel export.
+* **`report.py`**: storage helpers, public payload (hides closed jobs and jobs from failed sources; Rakuten appears only after HTTP 200), per-source status, CSV/Excel export.
 
 ### Data model
 
@@ -130,6 +130,17 @@ docker compose logs -f api      # crawler output appears as "[crawler] ..." line
 ```
 
 Local dev (no Docker): `cd backend && python3 server.py` (port 8765), then `npm install && npm run dev`. Vite proxies `/api`.
+
+### AWS EC2 with host Nginx
+
+The Compose ports are bound to localhost: the web container on `127.0.0.1:8080` and the API on `127.0.0.1:8765`. Host Nginx routes `/` to the web container and `/api/` to the API. Copy `deploy/nginx-aws.conf` to `/etc/nginx/conf.d/keralatekkyapp.conf`, update `server_name` if your public IP changes, then run:
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+Allow inbound TCP port 80 in the EC2 security group. No CORS or `VITE_API_URL` setting is needed for this same-origin proxy setup.
 
 After changing code, rebuild only what you touched. Saved jobs live in a Docker volume and survive rebuilds:
 

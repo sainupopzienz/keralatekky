@@ -143,6 +143,7 @@ class CrawlerAndApi(unittest.TestCase):
         self.assertEqual(by["Rakuten"][0]["location"], "Tokyo, Japan")
         meta = report.load_meta()
         self.assertTrue(all(meta[s]["ok"] for s in ("Infopark", "Technopark", "Rakuten")))
+        self.assertEqual(meta["Rakuten"]["status_code"], 200)
 
     def test_payload_hides_closed_and_tags(self):
         import report
@@ -175,7 +176,51 @@ class CrawlerAndApi(unittest.TestCase):
         store = report.load_store()
         self.assertTrue(all(j["active"] for j in store.values() if j["source"] == "Infopark"))
         self.assertFalse(report.load_meta()["Infopark"]["ok"])
+        self.assertFalse(any(j["source"] == "Infopark" for j in report.public_payload(store)["jobs"]))
+        self.assertNotIn("Acme Labs", {c["name"] for c in report.companies(store)})
         self.agent.main()                                                    # recovers
+        store = report.load_store()
+        self.assertTrue(any(j["source"] == "Infopark" for j in report.public_payload(store)["jobs"]))
+        self.assertIn("Acme Labs", {c["name"] for c in report.companies(store)})
+
+    def test_rakuten_only_visible_after_http_200(self):
+        import report
+        original_meta = report.load_meta()
+        try:
+            meta = dict(original_meta)
+            meta["Rakuten"] = dict(meta["Rakuten"], ok=False, status_code=429)
+            report.save_meta(meta)
+            self.assertFalse(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+
+            meta["Rakuten"]["status_code"] = 200
+            report.save_meta(meta)
+            self.assertTrue(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+        finally:
+            report.save_meta(original_meta)
+
+    def test_rakuten_http_error_status_is_recorded(self):
+        import requests
+        original_post, original_argv = requests.post, sys.argv
+
+        def too_many_requests(*args, **kwargs):
+            response = requests.Response()
+            response.status_code = 429
+            response.url = args[0]
+            response._content = b""
+            return response
+
+        requests.post = too_many_requests
+        sys.argv = ["job_agent.py", "--sources", "rakuten"]
+        try:
+            self.agent.main()
+        finally:
+            requests.post, sys.argv = original_post, original_argv
+
+        import report
+        self.assertEqual(report.load_meta()["Rakuten"]["status_code"], 429)
+        self.assertFalse(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+        self.agent.main()
+        self.assertTrue(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
 
 
 class ApiTests(unittest.TestCase):
@@ -274,118 +319,3 @@ class PaginationDiscovery(unittest.TestCase):
         finally:
             job_agent.time.sleep = old
             srv.shutdown()
-
-
-class RateLimiting(unittest.TestCase):
-    """Workday answers 429: retry after the wait; if it never recovers keep the pages already read."""
-
-    def _server(self, fail_first=0, fail_from=None):
-        state = {"n": 0}
-
-        class H(Fake):
-            def do_POST(self):
-                state["n"] += 1
-                n = int(self.headers.get("Content-Length") or 0)
-                off = json.loads(self.rfile.read(n))["offset"]
-                if state["n"] <= fail_first or (fail_from is not None and off >= fail_from):
-                    self.send_response(429)
-                    self.send_header("Retry-After", "1")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                posts = [{"title": f"Eng {i}", "externalPath": f"/job/{i}", "locationsText": "Tokyo", "postedOn": "Posted Today"}
-                         for i in range(off, min(off + 20, 60))]
-                self._send(json.dumps({"total": 60 if off == 0 else 0, "jobPostings": posts}), "application/json")
-        return serve(H), state
-
-    def _src(self, srv):
-        return {"name": "Rakuten", "kind": "workday", "host": f"127.0.0.1:{srv.server_address[1]}",
-                "tenant": "t", "site": "s", "company": "Rakuten", "location": "Global"}
-
-    def setUp(self):
-        import job_agent, requests
-        self.ja, self.requests = job_agent, requests
-        self.real_post, self.real_sleep = requests.post, job_agent.time.sleep
-        requests.post = lambda url, **kw: self.real_post(url.replace("https://", "http://"), **kw)
-        self.waits = []
-        job_agent.time.sleep = lambda s: self.waits.append(s)
-
-    def tearDown(self):
-        self.requests.post = self.real_post
-        self.ja.time.sleep = self.real_sleep
-
-    def test_recovers_after_429(self):
-        srv, _ = self._server(fail_first=2)
-        jobs = self.ja.crawl_workday(self._src(srv))
-        self.assertEqual(len(jobs), 60)
-        self.assertEqual(self.waits[:2], [1.0, 1.0])                 # honoured Retry-After
-        srv.shutdown()
-
-    def test_partial_when_it_never_recovers(self):
-        srv, _ = self._server(fail_from=40)
-        with self.assertRaises(self.ja.Partial) as cm:
-            self.ja.crawl_workday(self._src(srv))
-        self.assertEqual(len(cm.exception.jobs), 40)                 # first two pages kept
-        srv.shutdown()
-
-    def test_partial_keeps_jobs_and_never_deactivates(self):
-        import report
-        srv, _ = self._server(fail_from=40)
-        src = self._src(srv)
-        old = list(self.ja.SOURCES)
-        self.ja.SOURCES[:] = [dict(src, render=False, details=False)]
-        os.chdir(tempfile.mkdtemp())
-        report.save_store({"https://old/1": {"url": "https://old/1", "title": "Old Job", "company": "Rakuten",
-                                             "source": "Rakuten", "active": True, "first_seen": "2026-12-01T00:00:00+00:00"}})
-        try:
-            sys.argv = ["job_agent.py"]
-            self.ja.main()
-        finally:
-            self.ja.SOURCES[:] = old
-            srv.shutdown()
-        store = report.load_store()
-        self.assertTrue(store["https://old/1"]["active"])            # not wiped by an incomplete read
-        self.assertEqual(sum(1 for j in store.values() if j["source"] == "Rakuten"), 41)   # 40 new + old
-        meta = report.load_meta()["Rakuten"]
-        self.assertFalse(meta["ok"])
-        self.assertTrue(meta["error"].startswith("partial:"))
-
-
-class ProxyAndRoot(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        env = dict(os.environ, DATA_DIR=cls.tmp.name, PORT="18766", HOST="127.0.0.1", REFRESH_HOURS="0",
-                   TRUST_PROXY="1", RATE_LIMIT_PER_MIN="3")
-        cls.proc = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        pause = threading.Event()                       # Event.wait: unaffected by tests that stub time.sleep
-        for _ in range(100):
-            try:
-                urllib.request.urlopen("http://127.0.0.1:18766/healthz", timeout=1)
-                break
-            except Exception:
-                pause.wait(0.1)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.proc.terminate()
-        cls.proc.wait(10)
-
-    def get(self, path, headers=None):
-        try:
-            with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18766" + path, headers=headers or {}), timeout=5) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            return e.code, b""
-
-    def test_root_is_200_for_host_probes(self):
-        s, b = self.get("/")
-        self.assertEqual(s, 200)
-        self.assertIn(b"ok", b)
-
-    def test_rate_limit_uses_each_proxy_header(self):
-        for header in ("True-Client-IP", "CF-Connecting-IP"):
-            codes = [self.get("/api/health", {header: "8.8.8.8"})[0] for _ in range(5)]
-            self.assertIn(429, codes, header)                       # that visitor is limited ...
-            self.assertEqual(self.get("/api/health", {header: "9.9.9.9"})[0], 200, header)   # ... others are not

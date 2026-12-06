@@ -143,6 +143,7 @@ class CrawlerAndApi(unittest.TestCase):
         self.assertEqual(by["Rakuten"][0]["location"], "Tokyo, Japan")
         meta = report.load_meta()
         self.assertTrue(all(meta[s]["ok"] for s in ("Infopark", "Technopark", "Rakuten")))
+        self.assertEqual(meta["Rakuten"]["status_code"], 200)
 
     def test_payload_hides_closed_and_tags(self):
         import report
@@ -175,7 +176,51 @@ class CrawlerAndApi(unittest.TestCase):
         store = report.load_store()
         self.assertTrue(all(j["active"] for j in store.values() if j["source"] == "Infopark"))
         self.assertFalse(report.load_meta()["Infopark"]["ok"])
+        self.assertFalse(any(j["source"] == "Infopark" for j in report.public_payload(store)["jobs"]))
+        self.assertNotIn("Acme Labs", {c["name"] for c in report.companies(store)})
         self.agent.main()                                                    # recovers
+        store = report.load_store()
+        self.assertTrue(any(j["source"] == "Infopark" for j in report.public_payload(store)["jobs"]))
+        self.assertIn("Acme Labs", {c["name"] for c in report.companies(store)})
+
+    def test_rakuten_only_visible_after_http_200(self):
+        import report
+        original_meta = report.load_meta()
+        try:
+            meta = dict(original_meta)
+            meta["Rakuten"] = dict(meta["Rakuten"], ok=False, status_code=429)
+            report.save_meta(meta)
+            self.assertFalse(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+
+            meta["Rakuten"]["status_code"] = 200
+            report.save_meta(meta)
+            self.assertTrue(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+        finally:
+            report.save_meta(original_meta)
+
+    def test_rakuten_http_error_status_is_recorded(self):
+        import requests
+        original_post, original_argv = requests.post, sys.argv
+
+        def too_many_requests(*args, **kwargs):
+            response = requests.Response()
+            response.status_code = 429
+            response.url = args[0]
+            response._content = b""
+            return response
+
+        requests.post = too_many_requests
+        sys.argv = ["job_agent.py", "--sources", "rakuten"]
+        try:
+            self.agent.main()
+        finally:
+            requests.post, sys.argv = original_post, original_argv
+
+        import report
+        self.assertEqual(report.load_meta()["Rakuten"]["status_code"], 429)
+        self.assertFalse(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
+        self.agent.main()
+        self.assertTrue(any(j["source"] == "Rakuten" for j in report.public_payload(report.load_store())["jobs"]))
 
 
 class ApiTests(unittest.TestCase):

@@ -3,8 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
-# API address baked into the build (empty = same origin, via nginx /api). Set when the API is on another domain.
-ARG VITE_API_URL=
+ARG VITE_API_URL
 ENV VITE_API_URL=$VITE_API_URL
 RUN npm run build
 

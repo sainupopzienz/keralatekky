@@ -205,7 +205,11 @@ export default function JobsPage({ payload, loading, sample, error, sync, params
             {failing.map(([name, m]) => (
               <p key={name} className="flex gap-3 rounded-xl bg-amber-soft px-4 py-3 text-sm text-amber-ink">
                 <AlertTriangle size={18} className="mt-0.5 shrink-0" aria-hidden />
-                <span>{name} could not be read on the last sync{m.error ? ` (${m.error})` : ''}. Showing what was saved earlier.</span>
+                <span>
+                  {name.toLowerCase() === 'rakuten'
+                    ? 'Rakuten listings are temporarily unavailable. They will return after a successful sync.'
+                    : `${name} could not be read on the last sync${m.error ? ` (${m.error})` : ''}. Showing what was saved earlier.`}
+                </span>
               </p>
             ))}
           </div>

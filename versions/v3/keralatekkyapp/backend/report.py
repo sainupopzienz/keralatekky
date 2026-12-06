@@ -98,11 +98,25 @@ def days_left(job, today=None):
     return (date.fromisoformat(job["closes_iso"]) - (today or date.today())).days
 
 
+def _hidden_sources(meta):
+    hidden = set()
+    for name, status in meta.items():
+        if not isinstance(status, dict):
+            continue
+        if name.lower() == "rakuten":
+            if status.get("status_code") != 200:
+                hidden.add(name)
+        elif status.get("ok") is False:
+            hidden.add(name)
+    return hidden
+
+
 def companies(store):
     """Companies with at least one HR e-mail, for the Apply page. Most jobs first."""
     out = {}
+    hidden = _hidden_sources(load_meta())
     for j in normalised(store, only_active=True):
-        if not j["emails"] or not j["company"]:
+        if j["source"] in hidden or not j["emails"] or not j["company"]:
             continue
         c = out.setdefault(j["company"].strip(), {"name": j["company"].strip(), "emails": [],
                                                   "source": j["source"], "jobs": 0})
@@ -117,10 +131,12 @@ def public_payload(store):
     """What the web app downloads: only fields it displays."""
     keep = ("id", "title", "company", "source", "location", "posted_iso", "closes_iso", "exp",
             "emails", "phones", "url", "cats")
+    meta = load_meta()
+    hidden = _hidden_sources(meta)
     jobs = [{k: j[k] for k in keep} for j in normalised(store, only_active=True)
-            if (days_left(j) is None or days_left(j) >= 0)]          # drop jobs past their closing date
+            if j["source"] not in hidden and (days_left(j) is None or days_left(j) >= 0)]
     return {"generated": utcnow(), "count": len(jobs),
-            "sources": load_meta(), "jobs": jobs}
+            "sources": meta, "jobs": jobs}
 
 
 # ---------------------------------------------------------------- exports ----

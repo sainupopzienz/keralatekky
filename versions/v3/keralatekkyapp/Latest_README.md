@@ -250,7 +250,6 @@ attach your resume there before sending. (A resume upload and an `.eml` draft fe
 * SSL certificate errors in the log (corporate proxy such as Zscaler): set `INSECURE_TLS=1` in `.env`, then `docker compose up -d`.
 * Technopark "Sync issue": needs Chromium; `playwright` in `requirements.txt` must equal the image tag in `backend/Dockerfile` (both 1.48.0). If it connects but finds 0 jobs, read `/data/debug_Technopark.html`.
 * Changed a job but the page still shows the old list: hard refresh (Ctrl+F5).
-* Banner "`<source>` could not be read ... 429 Too Many Requests": the source's website briefly rate-limited the crawler. The crawler now waits and retries (honouring `Retry-After`), keeps the jobs it already read ("partial") and never marks existing jobs inactive after an incomplete read. Just press **Refresh jobs** again later; avoid running several crawls at once (for example a local copy and a hosted copy at the same moment).
 
 ## 7. Tests
 ```bash
@@ -382,15 +381,6 @@ docker compose up -d --build
 **If the website is on a static host instead of the nginx container** (Render Static Site, Netlify, Vercel): set `VITE_API_URL` as an environment variable in that host's build settings. The backend side stays the same, and `nginx/default.conf` is not used.
 
 **Simplest alternative:** keep only `keralatekky.sainu.xyz`. The website reaches the API at `/api` on the same domain through the existing nginx, so leave `VITE_API_URL` and `CORS_ORIGINS` empty and skip the second domain.
-
-### Render specifics (what the logs mean)
-* The API listens on the `PORT` Render provides (for example `10000`); nothing to configure. Set the service's **Health Check Path** to `/healthz`.
-* `"GET / 404"` or `"HEAD / 404"` in older logs: Render's own probe asking for `/`. Harmless; the current version answers `200` there.
-* `Request timed out: TimeoutError` lines: idle keep-alive connections closing. Harmless; no longer logged.
-* Many `GET /api/jobs ... 304` lines: browsers re-checking the list; a `304` has no body and costs almost nothing.
-* `WEB_CONCURRENCY=1` message: Render default for Python hosts; unused by this app.
-* Client addresses in the log: with `TRUST_PROXY=1` the server reads `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP` or the last `X-Forwarded-For` entry. If every request still logs `127.0.0.1`, your host does not forward a client address; then all visitors share one rate-limit bucket, so raise `RATE_LIMIT_PER_MIN` (for example `600`).
-* Crawler lines start with `[crawler]` in the Render logs. A free instance sleeps when idle and has no disk, so jobs are re-crawled after each wake-up.
 
 ### Alternative: keep one address using a rewrite (no CORS, no `VITE_API_URL`)
 Host the frontend where you can add a rewrite/proxy rule `/api/*  ->  https://api.example.com/api/*` (Render Static Site "Rewrite" rule,
