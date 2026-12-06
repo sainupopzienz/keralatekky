@@ -1,0 +1,34 @@
+name: kerala-tech-jobs
+
+services:
+  # Crawler + JSON API. Idle most of the time: one sync every REFRESH_HOURS, readers hit a cached file.
+  api:
+    build:
+      context: ./backend
+    image: local/ktj-api:latest
+    restart: unless-stopped
+    environment:
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}          # optional; enables /api/run, /api/status, exports
+      REFRESH_HOURS: ${REFRESH_HOURS:-12}
+      REFRESH_COOLDOWN_MIN: ${REFRESH_COOLDOWN_MIN:-30}
+      INSECURE_TLS: ${INSECURE_TLS:-}          # 1 only if a corporate proxy (Zscaler) breaks HTTPS
+    volumes:
+      - jobs_data:/data
+    mem_limit: 1g                            # Chromium only runs during a sync
+    cpus: 1.0
+    shm_size: 256m
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: local/ktj-web:latest
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "8080:80"
+    mem_limit: 64m
+
+volumes:
+  jobs_data:
